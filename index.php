@@ -574,7 +574,8 @@ function insightInput(bool $partial) {
             $clean[$t] = true;
         }
         if (count($clean) > 10) return 'Höchstens 10 Tags.';
-        $out['tags'] = array_keys($clean);
+        // array_keys() turns numeric keys like "2211" into integers
+        $out['tags'] = array_map('strval', array_keys($clean));
     }
 
     if (!$partial) {
@@ -594,7 +595,7 @@ function apiInsight(array $i, bool $full): array {
         'id'            => $i['id'],
         'title'         => $i['title'],
         'kind'          => $i['kind'],
-        'tags'          => $i['tags'],
+        'tags'          => array_map('strval', $i['tags']), // posts stored before the fix may hold integers
         'project'       => $i['project'],
         'author'        => $i['author'],
         'phase'         => insightPhase($i),
@@ -628,7 +629,7 @@ function runInsightsApi(string $method, ?string $id, array $token): void {
             if ($filter === 'hot' && $phase !== 'hot') return false;
             if ($filter === 'current' && $phase === 'archive') return false;
             if ($since !== null && max($i['created'], $i['updated']) < $since) return false;
-            return $tag === '' || in_array($tag, $i['tags'], true);
+            return $tag === '' || in_array($tag, array_map('strval', $i['tags']), true);
         });
         $full = !empty($_GET['full']);
         apiReply(200, ['ok' => true, 'insights' => array_values(array_map(fn($i) => apiInsight($i, $full), $list))]);
@@ -1113,7 +1114,7 @@ header('Content-Type: text/html; charset=utf-8');
             <?= $i['project'] !== '' ? htmlspecialchars($i['project']) . ' · ' : '' ?>von <?= htmlspecialchars($i['author']) ?>
             · <?= date('d.m.Y H:i', $i['created']) ?>
             <?= $i['updated'] > $i['created'] + 60 ? '· aktualisiert ' . date('d.m.Y H:i', $i['updated']) : '' ?>
-            <?php foreach ($i['tags'] as $tag): ?> <span class="tag">#<?= htmlspecialchars($tag) ?></span><?php endforeach; ?>
+            <?php foreach ($i['tags'] as $tag): ?> <span class="tag">#<?= htmlspecialchars((string)$tag) ?></span><?php endforeach; ?>
           </div>
         </summary>
         <div class="entry-text insight-body"><?= htmlspecialchars($i['body']) ?></div>
