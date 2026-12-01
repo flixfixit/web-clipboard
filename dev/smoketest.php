@@ -351,6 +351,13 @@ check('filter=hot&full=1 liefert sie mit Text', ($found[0]['body'] ?? '') === $b
 [, , $j] = api('GET', '/?api=insights&tag=solr', [$board]);
 $ids = array_column($j['insights'] ?? [], 'id');
 check('Filter nach Tag', in_array($formId, $ids, true) && !in_array($insightId, $ids, true));
+[$s, , $j] = api('POST', '/?api=insights', [$board, 'Content-Type: application/json'],
+    json_encode(['title' => "Numerisches Tag $title", 'body' => 'x', 'tags' => ['2211', 'sap-commerce']]));
+$numId = $j['insight']['id'] ?? '';
+[, , $l] = api('GET', '/?api=insights&tag=2211', [$board]);
+check('Numerisches Tag bleibt Text und ist filterbar', $s === 201 && ($j['insight']['tags'] ?? []) === ['2211', 'sap-commerce']
+    && in_array($numId, array_column($l['insights'] ?? [], 'id'), true), "Status $s");
+api('DELETE', '/?api=insights&id=' . urlencode($numId), [$board]);
 [, , $j] = api('GET', '/?api=insights&since=' . urlencode(date('c', time() + 3600)), [$board]);
 check('since in der Zukunft liefert nichts Neues', !in_array($insightId, array_column($j['insights'] ?? [], 'id'), true));
 [$s] = api('GET', '/?api=insights&since=kein-datum', [$board]);
