@@ -289,6 +289,111 @@ req('POST', '/', ['pin' => $pin]);
 preg_match('#name="csrf" value="([0-9a-f]{64})"#', $page, $m);
 $csrf = $m[1] ?? $csrf;
 
+echo "\nToken-Bereiche und schwarzes Brett (Erkenntnisse):\n";
+// Creates a token with a unique name via the UI, returns [plain token, token id]
+function newToken(string $label, string $scope): array {
+    global $csrf;
+    $name = "smoketest-$label-" . bin2hex(random_bytes(3));
+    req('POST', '/', ['newtoken' => '1', 'token_name' => $name, 'token_scope' => $scope, 'csrf' => $csrf]);
+    [, $page] = req('GET', '/');
+    preg_match('#cbt_[0-9a-f]{48}#', $page, $m);
+    preg_match('#' . preg_quote($name, '#') . '</strong>.*?\?deltoken=([0-9a-f]+)&amp;csrf=#s', $page, $id);
+    return [$m[0] ?? '', $id[1] ?? '', $name];
+}
+[$boardToken, $boardTokenId, $boardName] = newToken('brett', 'insights');
+[$clipToken, $clipTokenId] = newToken('clip', 'clipboard');
+[$bothToken, $bothTokenId] = newToken('beide', 'all');
+$board = "X-Clipboard-Token: $boardToken";
+$clip  = "X-Clipboard-Token: $clipToken";
+$both  = "X-Clipboard-Token: $bothToken";
+[, $page] = req('GET', '/');
+check('Token-Liste zeigt den Zugriff', (bool)preg_match('#' . preg_quote($boardName, '#')
+    . '</strong> <code>[^<]*</code>\s*<span class="file-sub">Erkenntnisse</span>#', $page));
+
+[$s, , $j] = api('GET', '/?api=ping', [$board]);
+check('ping meldet die Bereiche des Tokens', $s === 200 && ($j['scopes'] ?? []) === ['insights'], "Status $s");
+[$s] = api('GET', '/?api=texts', [$board]);
+check('Erkenntnis-Token darf das Clipboard nicht lesen → 403', $s === 403, "Status $s");
+[$s] = api('GET', '/?api=insights', [$clip]);
+check('Clipboard-Token darf die Erkenntnisse nicht lesen → 403', $s === 403, "Status $s");
+[$s] = api('GET', '/?api=texts', [$both]);
+[$s2] = api('GET', '/?api=insights', [$both]);
+check('Token mit beiden Bereichen darf beides', $s === 200 && $s2 === 200, "Status $s / $s2");
+
+$title = 'Smoketest <b>Mailversand</b> ' . bin2hex(random_bytes(4));
+$body = "## Problem\nMails gehen verloren – äöü <script>x</script>\n\n## Lösung\nRetry-Job";
+[$s, , $j] = api('POST', '/?api=insights', [$board, 'Content-Type: application/json'],
+    json_encode(['title' => $title, 'body' => $body, 'kind' => 'fix', 'tags' => ['SAP-Commerce', 'email', 'email'], 'project' => 'Test']));
+$insightId = $j['insight']['id'] ?? '';
+check('Erkenntnis als JSON posten → 201, Hot News', $s === 201 && ($j['insight']['phase'] ?? '') === 'hot'
+    && ($j['insight']['author'] ?? '') === $boardName && ($j['insight']['body'] ?? '') === $body, "Status $s");
+check('Tags werden normalisiert', ($j['insight']['tags'] ?? []) === ['sap-commerce', 'email']);
+[$ct, $mp] = multipart(['title' => "Form-Post $title", 'body' => 'Prüfauftrag aus Formularfeldern', 'kind' => 'pruefauftrag', 'tags' => 'solr, sap-commerce'], []);
+[$s, , $j] = api('POST', '/?api=insights', [$board, $ct], $mp);
+$formId = $j['insight']['id'] ?? '';
+check('Erkenntnis als Formular posten → 201', $s === 201 && ($j['insight']['tags'] ?? []) === ['solr', 'sap-commerce'], "Status $s");
+foreach ([
+    'ohne Titel'    => ['body' => 'x'],
+    'ohne Text'     => ['title' => 'x'],
+    'falsche Art'   => ['title' => 'x', 'body' => 'x', 'kind' => 'gerücht'],
+    'falsches Tag'  => ['title' => 'x', 'body' => 'x', 'tags' => ['a b']],
+] as $label => $payload) {
+    [$s] = api('POST', '/?api=insights', [$board, 'Content-Type: application/json'], json_encode($payload));
+    check("Erkenntnis $label → 400", $s === 400, "Status $s");
+}
+
+[, , $j] = api('GET', '/?api=insights', [$both]);
+check('Liste enthält die Erkenntnis (ohne Text)', in_array($insightId, array_column($j['insights'] ?? [], 'id'), true)
+    && !isset($j['insights'][0]['body']));
+[, , $j] = api('GET', '/?api=insights&filter=hot&full=1', [$board]);
+$found = array_values(array_filter($j['insights'] ?? [], fn($i) => $i['id'] === $insightId));
+check('filter=hot&full=1 liefert sie mit Text', ($found[0]['body'] ?? '') === $body);
+[, , $j] = api('GET', '/?api=insights&tag=solr', [$board]);
+$ids = array_column($j['insights'] ?? [], 'id');
+check('Filter nach Tag', in_array($formId, $ids, true) && !in_array($insightId, $ids, true));
+[, , $j] = api('GET', '/?api=insights&since=' . urlencode(date('c', time() + 3600)), [$board]);
+check('since in der Zukunft liefert nichts Neues', !in_array($insightId, array_column($j['insights'] ?? [], 'id'), true));
+[$s] = api('GET', '/?api=insights&since=kein-datum', [$board]);
+check('Ungültiges since → 400', $s === 400, "Status $s");
+[$s, , $j] = api('GET', '/?api=insights&id=' . urlencode($insightId), [$board]);
+check('Einzelne Erkenntnis lesen', $s === 200 && ($j['insight']['title'] ?? '') === $title, "Status $s");
+
+[$s] = api('PUT', '/?api=insights&id=' . urlencode($insightId), [$both, 'Content-Type: application/json'], '{"title": "fremd"}');
+check('Fremdes Token darf nicht ändern → 403', $s === 403, "Status $s");
+[$s, , $j] = api('PUT', '/?api=insights&id=' . urlencode($insightId), [$board, 'Content-Type: application/json'], json_encode(['title' => "$title v2"]));
+check('Autor-Token ändert per PUT', $s === 200 && ($j['insight']['title'] ?? '') === "$title v2" && ($j['insight']['body'] ?? '') === $body, "Status $s");
+[$ct, $mp] = multipart(['body' => 'Korrigierter Text'], []);
+[$s, , $j] = api('POST', '/?api=insights&id=' . urlencode($formId) . '&_method=PUT', [$board, $ct], $mp);
+check('Ändern per POST &_method=PUT', $s === 200 && ($j['insight']['body'] ?? '') === 'Korrigierter Text', "Status $s");
+
+[, $page] = req('GET', '/?view=insights');
+check('Reiter Erkenntnisse zeigt die Meldung escaped als Hot News', str_contains($page, htmlspecialchars("$title v2"))
+    && !str_contains($page, '<script>x</script>') && str_contains($page, 'Hot News'));
+[, $page] = req('GET', '/');
+check('Clipboard-Ansicht zeigt keine Erkenntnisse, aber den Hinweis im Reiter', !str_contains($page, htmlspecialchars("$title v2"))
+    && str_contains($page, 'class="badge"'));
+[$s] = api('GET', '/?api=texts&id=' . urlencode($insightId), [$both]);
+check('Erkenntnisse tauchen nicht im Clipboard auf', $s === 404, "Status $s");
+
+[$s] = api('DELETE', '/?api=insights&id=' . urlencode($insightId), [$both]);
+check('Fremdes Token darf nicht löschen → 403', $s === 403, "Status $s");
+[$s] = api('DELETE', '/?api=insights&id=' . urlencode($insightId), [$board]);
+[$s2] = api('GET', '/?api=insights&id=' . urlencode($insightId), [$board]);
+check('Autor-Token löscht seine Erkenntnis', $s === 200 && $s2 === 404, "Status $s / $s2");
+[$s] = req('GET', '/?delinsight=' . urlencode($formId));
+check('Löschen in der Oberfläche ohne CSRF-Token → 403', $s === 403, "Status $s");
+req('GET', '/?delinsight=' . urlencode($formId) . '&csrf=' . $csrf);
+[$s] = api('GET', '/?api=insights&id=' . urlencode($formId), [$board]);
+check('Löschen in der Oberfläche (beliebige Meldung)', $s === 404, "Status $s");
+
+foreach ([$boardTokenId, $clipTokenId, $bothTokenId] as $tid) req('GET', '/?deltoken=' . urlencode($tid) . '&csrf=' . $csrf);
+[$s] = api('GET', '/?api=ping', [$board]);
+check('Test-Tokens wieder widerrufen', $boardTokenId !== '' && $s === 401, "Status $s");
+req('POST', '/', ['pin' => $pin]);
+[, $page] = req('GET', '/');
+preg_match('#name="csrf" value="([0-9a-f]{64})"#', $page, $m);
+$csrf = $m[1] ?? $csrf;
+
 [$s] = req('GET', '/?logout=1');
 check('Abmelden ohne CSRF-Token → 403, Session bleibt', $s === 403 && state() !== null, "Status $s");
 req('GET', '/?logout=1&csrf=' . $csrf);

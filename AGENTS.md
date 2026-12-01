@@ -10,7 +10,8 @@ Die Laufzeitdaten liegen standardmäßig im Projektverzeichnis:
 
 - `data.json`: Text-Einträge
 - `files.json`: Metadaten zu Uploads
-- `api-tokens.json`: Hashes der API-Tokens (liegt neben `data.json`)
+- `api-tokens.json`: Hashes und Zugriff (`scopes`) der API-Tokens (liegt neben `data.json`)
+- `insights.json`: Meldungen des schwarzen Bretts „Erkenntnisse“ (liegt neben `data.json`)
 - `uploads/`: zufällig benannte Datei-Blobs und temporäre Chunk-Ordner
 
 Diese Dateien und Ordnerinhalte sind lokale Laufzeitdaten und dürfen nicht ins Git-Repository.
@@ -26,7 +27,9 @@ Diese Dateien und Ordnerinhalte sind lokale Laufzeitdaten und dürfen nicht ins 
 ├── .htaccess              # Schutz für JSON-Speicher und config.php
 ├── uploads/
 │   └── .htaccess          # blockiert direkten Zugriff auf Upload-Blobs
-├── claude-skill/clipboard/ # Claude-Code-Skill + bash-Client für die REST-API (nicht im Release)
+├── claude-skill/          # Claude-Code-Skills + bash-Clients (nicht im Release)
+│   ├── clipboard/         # Texte und Dateien im Clipboard
+│   └── erkenntnisse/      # schwarzes Brett: Anleitung, Vorlage, Client
 ├── dev/                   # lokale Dev-Umgebung (Router, Dev-Config, Startskript, Smoke-Test)
 │   ├── apache.ps1         # Steuerung des lokalen Apache in WSL
 │   └── apache/            # vHost, Setup-Skript und PHP-Grenzen wie beim IONOS-Hosting
@@ -49,12 +52,14 @@ Diese Dateien und Ordnerinhalte sind lokale Laufzeitdaten und dürfen nicht ins 
 - Uploads werden im Browser in 5-MB-Chunks gesendet und serverseitig zusammengesetzt.
 - Downloads laufen immer über `index.php?download=...` (bzw. `?api=files&id=...`), damit der PIN- bzw. Token-Schutz greift.
 - REST-API: Anfragen mit `?api=...` beantwortet `runApi()` noch vor `session_start()`. Sie authentifizieren sich nur per API-Token (Header `X-Clipboard-Token` oder `Authorization: Bearer`), nie per Session. Oberfläche und API nutzen dieselben Funktionen (`addEntry()`, `deleteEntry()`, `storeUpload()`, `receiveChunk()`, `deleteFile()`, `clearAll()`, `sendFile()`).
-- API-Tokens werden in der Oberfläche unter „API-Zugänge“ erzeugt und widerrufen (`createToken()`, `deleteToken()`); gespeichert wird nur der SHA-256-Hash.
+- API-Tokens werden in der Oberfläche unter „API-Zugänge“ erzeugt und widerrufen (`createToken()`, `deleteToken()`); gespeichert wird nur der SHA-256-Hash. Jedes Token hat einen Zugriff (`TOKEN_SCOPES`: `clipboard`, `insights`); `runApi()` prüft ihn, Tokens ohne `scopes` dürfen beides.
+- Schwarzes Brett „Erkenntnisse“: `?view=insights` in der Oberfläche, `?api=insights` in der API (`runInsightsApi()`). Gespeichert in `insights.json`, gelesen und geschrieben nur über `insightsTx()` (Dateisperre, entfernt abgelaufene Meldungen). Die Phase (hot, aktuell, Archiv) ergibt sich aus dem Alter (`insightPhase()`).
 - Direkter Zugriff auf Upload-Dateien soll durch `uploads/.htaccess` verhindert werden.
 
 ## Wichtige Invarianten
 
 - Keine neuen Aktionen dürfen vor der Authentifizierungsprüfung erreichbar sein. Einzige Ausnahme ist `setup.php`: nur solange keine `config.php` existiert, nur im 30-Minuten-Zeitfenster und nie direkt aufrufbar. Die REST-API prüft ihr Token als Erstes in `runApi()`; neue API-Aktionen gehören hinter diese Prüfung.
+- Konstanten, die die API braucht, oben bei `TOKEN_SCOPES` definieren: `runApi()` läuft vor dem Rest der Datei, und anders als Funktionen werden `const`-Anweisungen erst beim Durchlaufen definiert.
 - API-Tokens nie aus der URL lesen und nie im Klartext speichern. Neue API-Aktionen in README (Abschnitt „REST-API“), im Skill (`claude-skill/clipboard/`) und in `dev/smoketest.php` ergänzen.
 - `setup.php` enthält Kopien von `.htaccess` und `uploads/.htaccess`. Wer diese Dateien ändert, passt `setupHtaccessFiles()` mit an; `dev/smoketest.php` prüft die Übereinstimmung.
 - Jede neue verändernde Aktion muss im CSRF-Block von `index.php` erfasst sein (`$changesState`). POST ist automatisch abgedeckt, GET-Aktionen müssen dort ergänzt werden, und Links/Formulare müssen `csrf` mitsenden.
@@ -73,6 +78,7 @@ Diese Dateien und Ordnerinhalte sind lokale Laufzeitdaten und dürfen nicht ins 
 - Textspeicher: `loadEntries()`, `saveEntries()` und Textaktionen
 - Datei-Metadaten: `loadFiles()`, `saveFiles()` und Dateiaktionen
 - Upload-Verhalten: `receiveChunk()` und JavaScript-Konstante `CHUNK_SIZE`
+- Schwarzes Brett: `insightsTx()`, `insightInput()`, `runInsightsApi()` und der Block `$view === 'insights'` im HTML
 - REST-API: `runApi()` und die Token-Funktionen darüber
 - Darstellung: `<style>` und gerendertes HTML in `index.php`
 - Client-Interaktion: JavaScript am Ende von `index.php`

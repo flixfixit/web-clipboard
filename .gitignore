@@ -16,5 +16,8 @@ login-attempts.json
 # API tokens (index.php, only hashes)
 api-tokens.json
 
+# Bulletin board "Erkenntnisse" (index.php)
+insights.json
+
 # Release builds (dev/build-release.ps1)
 dist/
