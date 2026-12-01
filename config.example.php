@@ -25,4 +25,11 @@ return [
     // Login throttling per client IP.
     'login_max_attempts' => 5,
     'login_lockout_minutes' => 15,
+
+    // Bulletin board "Erkenntnisse": file (empty = insights.json next to data_file)
+    // and lifecycle in days since posting: hot news, then visible, then archive.
+    'insights_file' => '',
+    'insights_hot_days' => 7,
+    'insights_visible_days' => 37,
+    'insights_delete_days' => 60,
 ];

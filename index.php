@@ -17,6 +17,10 @@ $defaultConfig = [
     'session_name'   => 'clipboard_session',
     'login_max_attempts'   => 5,    // failed logins per IP before a lockout
     'login_lockout_minutes' => 15,
+    'insights_file'         => '',  // bulletin board "Erkenntnisse"; empty = insights.json next to data.json
+    'insights_hot_days'     => 7,   // shown as hot news
+    'insights_visible_days' => 37,  // then normal; afterwards only in the archive
+    'insights_delete_days'  => 60,  // deleted after this many days
 ];
 
 $localConfigFile = __DIR__ . '/config.php';
@@ -67,6 +71,14 @@ define('LOGIN_MAX_ATTEMPTS', max(1, (int)$config['login_max_attempts']));
 define('LOGIN_LOCKOUT', max(1, (int)$config['login_lockout_minutes']) * 60);
 define('ATTEMPTS_FILE', dirname(DATA_FILE) . '/login-attempts.json');
 define('TOKENS_FILE', dirname(DATA_FILE) . '/api-tokens.json');
+define('INSIGHTS_FILE', (string)$config['insights_file'] !== '' ? (string)$config['insights_file'] : dirname(DATA_FILE) . '/insights.json');
+define('INSIGHTS_HOT_DAYS', max(0, (int)$config['insights_hot_days']));
+define('INSIGHTS_VISIBLE_DAYS', max(INSIGHTS_HOT_DAYS, (int)$config['insights_visible_days']));
+define('INSIGHTS_DELETE_DAYS', max(INSIGHTS_VISIBLE_DAYS, (int)$config['insights_delete_days']));
+// What an API token may access; tokens from before scopes existed get both.
+const TOKEN_SCOPES = ['clipboard' => 'Clipboard', 'insights' => 'Erkenntnisse'];
+const INSIGHT_KINDS = ['fix' => 'Fix', 'pruefauftrag' => 'Prüfauftrag', 'hinweis' => 'Hinweis'];
+const INSIGHT_MAX_BODY = 200000; // bytes
 
 // An empty PIN or one of the documented placeholders must never grant access,
 // otherwise a fresh deployment without config.php would be open to anyone.
@@ -150,7 +162,7 @@ if ($authenticated && empty($_SESSION['csrf'])) $_SESSION['csrf'] = bin2hex(rand
 define('CSRF_TOKEN', (string)($_SESSION['csrf'] ?? ''));
 $changesState = ($_SERVER['REQUEST_METHOD'] === 'POST' && !isset($_POST['pin']))
     || isset($_GET['delete']) || isset($_GET['delfile']) || isset($_GET['clearall']) || isset($_GET['logout'])
-    || isset($_GET['deltoken']);
+    || isset($_GET['deltoken']) || isset($_GET['delinsight']);
 if ($authenticated && $changesState) {
     $sent = $_POST['csrf'] ?? $_GET['csrf'] ?? '';
     if (!is_string($sent) || !hash_equals(CSRF_TOKEN, $sent)) {
@@ -177,7 +189,9 @@ if (isset($_GET['logout'])) {
 $newToken = '';
 if ($authenticated) {
     if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['newtoken'])) {
-        $_SESSION['new_token'] = createToken((string)($_POST['token_name'] ?? ''));
+        $scope = (string)($_POST['token_scope'] ?? '');
+        $_SESSION['new_token'] = createToken((string)($_POST['token_name'] ?? ''),
+            isset(TOKEN_SCOPES[$scope]) ? [$scope] : array_keys(TOKEN_SCOPES));
         header('Location: index.php#api');
         exit;
     }
@@ -392,7 +406,7 @@ function saveTokens(array $tokens): void {
     file_put_contents(TOKENS_FILE, json_encode($tokens, JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE));
 }
 
-function createToken(string $name): string {
+function createToken(string $name, array $scopes): string {
     $plain = 'cbt_' . bin2hex(random_bytes(24));
     $name = trim(preg_replace('/\s+/u', ' ', $name) ?? '');
     $tokens = loadTokens();
@@ -401,6 +415,7 @@ function createToken(string $name): string {
         'name'      => $name !== '' ? (preg_match('/^.{0,60}/u', $name, $m) ? $m[0] : 'API-Token') : 'API-Token',
         'hash'      => hash('sha256', $plain),
         'hint'      => substr($plain, 0, 10) . '…',
+        'scopes'    => array_values(array_intersect(array_keys(TOKEN_SCOPES), $scopes)),
         'created'   => time(),
         'last_used' => 0,
     ];
@@ -474,12 +489,193 @@ function apiTextFromRequest(): ?string {
     return null;
 }
 
-// ?api=ping|texts|files|all[&id=…]. Every call needs a valid token; failed
-// attempts count towards the same per-IP lockout as wrong PINs.
+function tokenScopes(array $t): array {
+    return is_array($t['scopes'] ?? null) ? $t['scopes'] : array_keys(TOKEN_SCOPES);
+}
+
+// ── Bulletin board ("Erkenntnisse") ──────────────────────────────────────────
+// Findings that agents in different projects post for each other. Kept apart
+// from the clipboard in insights.json: "Alle löschen" and the file TTL do not
+// touch it. A post is hot news for INSIGHTS_HOT_DAYS, then normal until
+// INSIGHTS_VISIBLE_DAYS, then only in the archive and deleted after
+// INSIGHTS_DELETE_DAYS (all counted from the first post).
+
+// Run $fn(array &$list) on the stored posts under an exclusive lock, with
+// expired posts already removed; writes the list back if it changed.
+function insightsTx(callable $fn) {
+    $fh = @fopen(INSIGHTS_FILE, 'c+');
+    if ($fh === false) throw new RuntimeException('insights.json ist nicht beschreibbar.');
+    flock($fh, LOCK_EX);
+    $raw = (string)stream_get_contents($fh);
+    $list = json_decode($raw, true);
+    $list = is_array($list) ? $list : [];
+    $cutoff = time() - INSIGHTS_DELETE_DAYS * 86400;
+    $list = array_values(array_filter($list, fn($i) => (int)($i['created'] ?? 0) >= $cutoff));
+    $result = $fn($list);
+    $json = json_encode(array_values($list), JSON_PRETTY_PRINT | JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+    if ($json !== $raw) {
+        ftruncate($fh, 0);
+        rewind($fh);
+        fwrite($fh, $json);
+    }
+    flock($fh, LOCK_UN);
+    fclose($fh);
+    return $result;
+}
+
+// Newest first.
+function loadInsights(): array {
+    $list = insightsTx(fn(array &$l) => $l);
+    usort($list, fn($a, $b) => $b['created'] <=> $a['created']);
+    return $list;
+}
+
+// 'hot', 'current' or 'archive', by age since the first post.
+function insightPhase(array $i): string {
+    $age = time() - (int)$i['created'];
+    if ($age < INSIGHTS_HOT_DAYS * 86400) return 'hot';
+    return $age < INSIGHTS_VISIBLE_DAYS * 86400 ? 'current' : 'archive';
+}
+
+// Validated fields from a JSON body or form fields. $partial: only the fields
+// that were sent (update). Returns the fields or an error message.
+function insightInput(bool $partial) {
+    $type = strtolower((string)($_SERVER['CONTENT_TYPE'] ?? ''));
+    $src = str_starts_with($type, 'application/json')
+        ? json_decode((string)file_get_contents('php://input'), true) : $_POST;
+    if (!is_array($src)) return 'Ungültiges JSON.';
+
+    $out = [];
+    foreach (['title' => 200, 'project' => 60] as $key => $max) {
+        if (!array_key_exists($key, $src)) continue;
+        if (!is_string($src[$key])) return "Feld $key muss Text sein.";
+        $v = trim(preg_replace('/\s+/u', ' ', $src[$key]) ?? '');
+        if (!preg_match('/^.{0,' . $max . '}$/u', $v)) return "Feld $key ist länger als $max Zeichen.";
+        $out[$key] = $v;
+    }
+    if (array_key_exists('body', $src)) {
+        if (!is_string($src['body'])) return 'Feld body muss Text sein.';
+        $out['body'] = trim(str_replace("\r\n", "\n", $src['body']));
+        if (strlen($out['body']) > INSIGHT_MAX_BODY) return 'Feld body ist zu lang (höchstens 200 KB).';
+    }
+    if (array_key_exists('kind', $src)) {
+        if (!is_string($src['kind']) || !isset(INSIGHT_KINDS[$src['kind']])) {
+            return 'Feld kind muss ' . implode(', ', array_keys(INSIGHT_KINDS)) . ' sein.';
+        }
+        $out['kind'] = $src['kind'];
+    }
+    if (array_key_exists('tags', $src)) {
+        $tags = is_array($src['tags']) ? $src['tags'] : explode(',', (string)$src['tags']);
+        $clean = [];
+        foreach ($tags as $t) {
+            $t = strtolower(trim((string)$t));
+            if ($t === '') continue;
+            if (!preg_match('/^[a-z0-9][a-z0-9._-]{0,39}$/', $t)) return "Ungültiges Tag: $t (erlaubt: a-z, 0-9, . _ -).";
+            $clean[$t] = true;
+        }
+        if (count($clean) > 10) return 'Höchstens 10 Tags.';
+        $out['tags'] = array_keys($clean);
+    }
+
+    if (!$partial) {
+        $out += ['kind' => 'hinweis', 'tags' => [], 'project' => ''];
+        if (($out['title'] ?? '') === '') return 'Feld title fehlt.';
+        if (($out['body'] ?? '') === '') return 'Feld body fehlt.';
+    } else {
+        if (isset($out['title']) && $out['title'] === '') return 'Feld title darf nicht leer sein.';
+        if (isset($out['body']) && $out['body'] === '') return 'Feld body darf nicht leer sein.';
+    }
+    return $out;
+}
+
+function apiInsight(array $i, bool $full): array {
+    $day = 86400;
+    $out = [
+        'id'            => $i['id'],
+        'title'         => $i['title'],
+        'kind'          => $i['kind'],
+        'tags'          => $i['tags'],
+        'project'       => $i['project'],
+        'author'        => $i['author'],
+        'phase'         => insightPhase($i),
+        'created'       => date('c', $i['created']),
+        'updated'       => date('c', $i['updated']),
+        'hot_until'     => date('c', $i['created'] + INSIGHTS_HOT_DAYS * $day),
+        'archived_from' => date('c', $i['created'] + INSIGHTS_VISIBLE_DAYS * $day),
+        'delete_at'     => date('c', $i['created'] + INSIGHTS_DELETE_DAYS * $day),
+    ];
+    if ($full) $out['body'] = $i['body'];
+    return $out;
+}
+
+// GET    ?api=insights[&filter=hot|current|all][&since=…][&tag=…][&full=1]
+// GET    ?api=insights&id=…
+// POST   ?api=insights          JSON or form fields: title, body, kind, tags, project
+// PUT    ?api=insights&id=…     only the token that posted it
+// DELETE ?api=insights&id=…     only the token that posted it
+function runInsightsApi(string $method, ?string $id, array $token): void {
+    if ($method === 'GET' && $id === null) {
+        $filter = (string)($_GET['filter'] ?? 'current');
+        if (!in_array($filter, ['hot', 'current', 'all'], true)) apiError(400, 'filter muss hot, current oder all sein.');
+        $since = null;
+        if (isset($_GET['since']) && $_GET['since'] !== '') {
+            $since = is_numeric($_GET['since']) ? (int)$_GET['since'] : strtotime((string)$_GET['since']);
+            if ($since === false) apiError(400, 'since ist kein gültiges Datum (z. B. 2026-11-30 oder 2026-11-30T14:00:00+01:00).');
+        }
+        $tag = strtolower((string)($_GET['tag'] ?? ''));
+        $list = array_filter(loadInsights(), function ($i) use ($filter, $since, $tag) {
+            $phase = insightPhase($i);
+            if ($filter === 'hot' && $phase !== 'hot') return false;
+            if ($filter === 'current' && $phase === 'archive') return false;
+            if ($since !== null && max($i['created'], $i['updated']) < $since) return false;
+            return $tag === '' || in_array($tag, $i['tags'], true);
+        });
+        $full = !empty($_GET['full']);
+        apiReply(200, ['ok' => true, 'insights' => array_values(array_map(fn($i) => apiInsight($i, $full), $list))]);
+    }
+    if ($method === 'GET') {
+        foreach (loadInsights() as $i) { if ($i['id'] === $id) apiReply(200, ['ok' => true, 'insight' => apiInsight($i, true)]); }
+        apiError(404, 'Erkenntnis nicht gefunden.');
+    }
+    if ($method === 'POST' && $id === null) {
+        $input = insightInput(false);
+        if (is_string($input)) apiError(400, $input);
+        $now = time();
+        $insight = ['id' => bin2hex(random_bytes(8))] + $input + [
+            'author' => $token['name'], 'author_token' => $token['id'], 'created' => $now, 'updated' => $now,
+        ];
+        insightsTx(function (array &$l) use ($insight) { $l[] = $insight; });
+        apiReply(201, ['ok' => true, 'insight' => apiInsight($insight, true)]);
+    }
+    if (($method === 'PUT' || $method === 'DELETE') && $id !== null) {
+        $input = $method === 'PUT' ? insightInput(true) : [];
+        if (is_string($input)) apiError(400, $input);
+        // Returns [HTTP status, updated post or null]
+        [$status, $insight] = insightsTx(function (array &$l) use ($id, $token, $method, $input) {
+            foreach ($l as $k => $i) {
+                if ($i['id'] !== $id) continue;
+                if ($i['author_token'] !== $token['id']) return [403, null];
+                if ($method === 'DELETE') { array_splice($l, $k, 1); return [200, null]; }
+                $l[$k] = array_replace($i, $input, ['updated' => time()]);
+                return [200, $l[$k]];
+            }
+            return [404, null];
+        });
+        if ($status === 404) apiError(404, 'Erkenntnis nicht gefunden.');
+        if ($status === 403) apiError(403, 'Nur das Token, das die Erkenntnis gepostet hat, darf sie ändern oder löschen.');
+        apiReply(200, $insight ? ['ok' => true, 'insight' => apiInsight($insight, true)] : ['ok' => true]);
+    }
+    apiError(405, 'Unbekannte API-Anfrage. Siehe README, Abschnitt „Schwarzes Brett“.');
+}
+
+// ?api=ping|texts|files|all|insights[&id=…]. Every call needs a valid token;
+// failed attempts count towards the same per-IP lockout as wrong PINs. The
+// token's scopes decide whether it may use the clipboard, the board or both.
 function runApi(): void {
     $method = $_SERVER['REQUEST_METHOD'];
-    // For clients or hosters that cannot send DELETE: POST …&_method=DELETE
-    if ($method === 'POST' && strtoupper((string)($_GET['_method'] ?? '')) === 'DELETE') $method = 'DELETE';
+    // For clients or hosters that cannot send DELETE/PUT: POST …&_method=DELETE|PUT
+    $override = strtoupper((string)($_GET['_method'] ?? ''));
+    if ($method === 'POST' && in_array($override, ['DELETE', 'PUT'], true)) $method = $override;
 
     if (!PIN_CONFIGURED) apiError(503, 'Clipboard ist noch nicht eingerichtet.');
     $plain = apiTokenFromRequest();
@@ -494,12 +690,24 @@ function runApi(): void {
         apiError(401, 'Ungültiges API-Token.');
     }
 
-    cleanupFiles();
     $resource = (string)$_GET['api'];
     $id = isset($_GET['id']) ? (string)$_GET['id'] : null;
+    $scope = $resource === 'insights' ? 'insights' : ($resource === 'ping' ? null : 'clipboard');
+    if ($scope !== null && !in_array($scope, tokenScopes($token), true)) {
+        apiError(403, 'Dieses Token hat keinen Zugriff auf ' . ($scope === 'insights' ? 'die Erkenntnisse.' : 'das Clipboard.'));
+    }
+    if ($scope === 'insights') {
+        try {
+            runInsightsApi($method, $id, $token);
+        } catch (RuntimeException $e) {
+            apiError(500, $e->getMessage());
+        }
+    }
+
+    cleanupFiles();
 
     if ($resource === 'ping' && $method === 'GET') {
-        apiReply(200, ['ok' => true, 'version' => APP_VERSION, 'token' => $token['name']]);
+        apiReply(200, ['ok' => true, 'version' => APP_VERSION, 'token' => $token['name'], 'scopes' => tokenScopes($token)]);
     }
 
     if ($resource === 'texts') {
@@ -568,7 +776,7 @@ function runApi(): void {
             : apiError(500, 'Einige Dateien konnten nicht gelöscht werden (Dateirechte prüfen).');
     }
 
-    apiError(in_array($resource, ['ping', 'texts', 'files', 'all'], true) ? 405 : 404,
+    apiError(in_array($resource, ['ping', 'texts', 'files', 'all', 'insights'], true) ? 405 : 404,
         'Unbekannte API-Anfrage. Siehe README, Abschnitt „REST-API“.');
 }
 
@@ -584,6 +792,9 @@ if ($authenticated) {
     }
     if (isset($_GET['err']) && $_GET['err'] === 'purge') {
         $error = 'Einige Dateien konnten nicht gelöscht werden (Dateirechte prüfen).';
+    }
+    if (isset($_GET['msg']) && $_GET['msg'] === 'insightdel') {
+        $message = 'Erkenntnis gelöscht.';
     }
     if (isset($_GET['msg']) && $_GET['msg'] === 'tokendel') {
         $message = 'API-Token widerrufen.';
@@ -668,6 +879,20 @@ if ($authenticated) {
         exit;
     }
 
+    // Delete a post from the bulletin board (any post, the PIN user is the admin)
+    if (isset($_GET['delinsight'])) {
+        $delId = (string)$_GET['delinsight'];
+        try {
+            insightsTx(function (array &$l) use ($delId) {
+                $l = array_values(array_filter($l, fn($i) => $i['id'] !== $delId));
+            });
+        } catch (RuntimeException $e) {
+            // not writable: nothing to delete
+        }
+        header('Location: index.php?view=insights&msg=insightdel');
+        exit;
+    }
+
     // Clear all: texts, file index and every blob under uploads/ (incl. orphans).
     // API tokens stay.
     if (isset($_GET['clearall'])) {
@@ -679,6 +904,14 @@ if ($authenticated) {
     $entries = loadEntries();
     $files   = loadFiles();
     $tokens  = loadTokens();
+    $view    = ($_GET['view'] ?? '') === 'insights' ? 'insights' : 'clipboard';
+    try {
+        $insights = loadInsights();
+    } catch (RuntimeException $e) {
+        $insights = [];
+        if ($view === 'insights') $error = $e->getMessage();
+    }
+    $hotCount = count(array_filter($insights, fn($i) => insightPhase($i) === 'hot'));
 
     if (isset($_GET['json'])) {
         header('Content-Type: application/json; charset=utf-8');
@@ -761,6 +994,24 @@ header('Content-Type: text/html; charset=utf-8');
   .spinner { display: inline-block; width: 14px; height: 14px; border: 2px solid #ccc; border-top-color: #4a6fa5; border-radius: 50%; animation: spin .7s linear infinite; vertical-align: -2px; margin-right: .4rem; }
   @keyframes spin { to { transform: rotate(360deg); } }
   .api-card { margin-top: 1.5rem; }
+  .tabs { display: flex; gap: .3rem; flex-wrap: wrap; }
+  .tab { font-size: 1.05rem; font-weight: 600; color: #888; text-decoration: none; padding: .3rem .6rem; border-radius: 6px; }
+  .tab:hover { background: #e4e8ef; }
+  .tab.active { color: #1a1a2e; background: #fff; box-shadow: 0 1px 4px rgba(0,0,0,.08); }
+  .badge { display: inline-block; background: #c0392b; color: #fff; font-size: .7rem; font-weight: 600; border-radius: 10px; padding: .05rem .45rem; vertical-align: 2px; }
+  .board-head { max-width: 700px; margin: 1.2rem auto .6rem; font-size: 1rem; color: #555; }
+  details.board-archive > summary { cursor: pointer; }
+  .insight > summary { cursor: pointer; list-style: none; }
+  .insight > summary::-webkit-details-marker { display: none; }
+  .insight-title { font-size: .98rem; }
+  .insight-body { margin-top: .7rem; padding-top: .7rem; border-top: 1px solid #e4e4e4; padding-right: 0; font-family: ui-monospace, Consolas, monospace; font-size: .84rem; }
+  .insight-hot { border-left: 4px solid #e67e22; background: #fffaf3; }
+  .insight-archive { opacity: .75; }
+  .kind { display: inline-block; font-size: .7rem; font-weight: 600; border-radius: 4px; padding: .05rem .4rem; margin-right: .3rem; color: #fff; vertical-align: 1px; }
+  .kind-fix { background: #2e7d32; }
+  .kind-pruefauftrag { background: #4a6fa5; }
+  .kind-hinweis { background: #888; }
+  .tag { color: #4a6fa5; }
   .api-card summary { cursor: pointer; font-weight: 600; color: #555; }
   .api-card .hint { font-size: .82rem; color: #777; margin: .7rem 0; line-height: 1.45; }
   .api-card code { font-family: ui-monospace, Consolas, monospace; font-size: .82rem; background: #f3f4f7; border-radius: 4px; padding: .1rem .3rem; word-break: break-all; }
@@ -772,6 +1023,7 @@ header('Content-Type: text/html; charset=utf-8');
   .token-list .file-sub { margin-top: .1rem; }
   .token-form { display: flex; gap: .5rem; flex-wrap: wrap; margin-top: .6rem; }
   .token-form input[type=text] { flex: 1; min-width: 12rem; width: auto; }
+  .token-form select { border: 1px solid #ccc; border-radius: 6px; padding: .5rem; font-size: .95rem; background: #fff; }
 </style>
 </head>
 <body>
@@ -807,11 +1059,16 @@ header('Content-Type: text/html; charset=utf-8');
   </div>
 
   <div class="top-bar">
-    <h1 style="font-size:1.2rem">📋 Clipboard</h1>
+    <nav class="tabs">
+      <a class="tab<?= $view === 'clipboard' ? ' active' : '' ?>" href="index.php">📋 Clipboard</a>
+      <a class="tab<?= $view === 'insights' ? ' active' : '' ?>" href="?view=insights">📌 Erkenntnisse<?php if ($hotCount): ?> <span class="badge" title="Hot News"><?= $hotCount ?></span><?php endif; ?></a>
+    </nav>
     <div style="display:flex;gap:.5rem;align-items:center">
-      <button class="btn btn-secondary" onclick="refreshEntries(this)">Aktualisieren</button>
-      <?php if (!empty($entries) || !empty($files)): ?>
-        <a class="btn btn-secondary" href="?clearall&amp;csrf=<?= htmlspecialchars(CSRF_TOKEN) ?>" onclick="return confirm('Alle Einträge UND Dateien löschen?')">Alle löschen</a>
+      <?php if ($view === 'clipboard'): ?>
+        <button class="btn btn-secondary" onclick="refreshEntries(this)">Aktualisieren</button>
+        <?php if (!empty($entries) || !empty($files)): ?>
+          <a class="btn btn-secondary" href="?clearall&amp;csrf=<?= htmlspecialchars(CSRF_TOKEN) ?>" onclick="return confirm('Alle Einträge UND Dateien löschen?')">Alle löschen</a>
+        <?php endif; ?>
       <?php endif; ?>
       <a class="btn btn-secondary" href="?logout&amp;csrf=<?= htmlspecialchars(CSRF_TOKEN) ?>">Abmelden</a>
     </div>
@@ -823,6 +1080,57 @@ header('Content-Type: text/html; charset=utf-8');
   <?php if ($error): ?>
     <div class="err"><?= htmlspecialchars($error) ?></div>
   <?php endif; ?>
+
+<?php if ($view === 'insights'): ?>
+
+  <div class="card">
+    <p class="hint" style="font-size:.85rem;color:#666;line-height:1.5">
+      Schwarzes Brett für Erkenntnisse aus den Projekten: Agenten posten hier per API (Token mit Zugriff auf „Erkenntnisse“),
+      andere Agenten lesen die Meldungen und prüfen sie für ihr eigenes Projekt.
+      Neue Meldungen sind <?= INSIGHTS_HOT_DAYS ?> Tage <strong>Hot News</strong>, bleiben bis Tag <?= INSIGHTS_VISIBLE_DAYS ?> sichtbar,
+      liegen danach im Archiv und werden nach <?= INSIGHTS_DELETE_DAYS ?> Tagen gelöscht.
+    </p>
+  </div>
+
+  <?php if (!$insights): ?>
+    <div class="empty">Noch keine Erkenntnisse.</div>
+  <?php endif; ?>
+
+  <?php foreach (['hot' => 'Hot News', 'current' => 'Aktuell', 'archive' => 'Archiv'] as $phase => $label): ?>
+    <?php $items = array_filter($insights, fn($i) => insightPhase($i) === $phase); ?>
+    <?php if (!$items) continue; ?>
+    <?php if ($phase === 'archive'): ?>
+      <details class="board-archive"><summary class="board-head"><?= $label ?> (<?= count($items) ?>)</summary>
+    <?php else: ?>
+      <h2 class="board-head"><?= $label ?> (<?= count($items) ?>)</h2>
+    <?php endif; ?>
+    <?php foreach ($items as $i): ?>
+      <details class="entry insight insight-<?= $phase ?>" id="i-<?= htmlspecialchars($i['id']) ?>">
+        <summary>
+          <span class="kind kind-<?= htmlspecialchars($i['kind']) ?>"><?= htmlspecialchars(INSIGHT_KINDS[$i['kind']] ?? $i['kind']) ?></span>
+          <strong class="insight-title"><?= htmlspecialchars($i['title']) ?></strong>
+          <div class="file-sub">
+            <?= $i['project'] !== '' ? htmlspecialchars($i['project']) . ' · ' : '' ?>von <?= htmlspecialchars($i['author']) ?>
+            · <?= date('d.m.Y H:i', $i['created']) ?>
+            <?= $i['updated'] > $i['created'] + 60 ? '· aktualisiert ' . date('d.m.Y H:i', $i['updated']) : '' ?>
+            <?php foreach ($i['tags'] as $tag): ?> <span class="tag">#<?= htmlspecialchars($tag) ?></span><?php endforeach; ?>
+          </div>
+        </summary>
+        <div class="entry-text insight-body"><?= htmlspecialchars($i['body']) ?></div>
+        <div class="entry-meta">
+          <span>Hot bis <?= date('d.m.Y', $i['created'] + INSIGHTS_HOT_DAYS * 86400) ?>
+            · Archiv ab <?= date('d.m.Y', $i['created'] + INSIGHTS_VISIBLE_DAYS * 86400) ?>
+            · gelöscht am <?= date('d.m.Y', $i['created'] + INSIGHTS_DELETE_DAYS * 86400) ?></span>
+          <a class="btn btn-danger" style="margin-left:auto" href="?delinsight=<?= urlencode($i['id']) ?>&amp;csrf=<?= htmlspecialchars(CSRF_TOKEN) ?>" onclick="return confirm('Erkenntnis löschen?')">Löschen</a>
+        </div>
+      </details>
+    <?php endforeach; ?>
+    <?php if ($phase === 'archive'): ?></details><?php endif; ?>
+  <?php endforeach; ?>
+
+  <div class="version">Clipboard <?= htmlspecialchars(APP_VERSION) ?></div>
+
+<?php else: ?>
 
   <div class="card">
     <form method="post">
@@ -888,9 +1196,11 @@ header('Content-Type: text/html; charset=utf-8');
   <details class="card api-card" id="api"<?= $newToken !== '' || ($_GET['msg'] ?? '') === 'tokendel' ? ' open' : '' ?>>
     <summary>API-Zugänge (<?= count($tokens) ?>)</summary>
     <p class="hint">
-      Mit einem API-Token können Programme, Skripte und Claude Texte und Dateien senden, lesen und löschen – ohne PIN.
+      Mit einem API-Token können Programme, Skripte und Claude ohne PIN Texte und Dateien senden, lesen und löschen
+      oder Erkenntnisse am schwarzen Brett posten und lesen.
       Endpunkt: <code><?= htmlspecialchars($apiBase) ?>?api=…</code>, Token im Header <code>X-Clipboard-Token</code>.
-      Jedes Token gewährt vollen Zugriff auf das Clipboard; nicht mehr benötigte Tokens bitte widerrufen.
+      Beim Erzeugen legst du fest, worauf ein Token zugreifen darf: das Clipboard, das schwarze Brett „Erkenntnisse“ oder beides.
+      Nicht mehr benötigte Tokens bitte widerrufen.
     </p>
 
     <?php if ($newToken !== ''): ?>
@@ -909,6 +1219,7 @@ header('Content-Type: text/html; charset=utf-8');
           <li>
             <div class="token-info">
               <strong><?= htmlspecialchars($t['name']) ?></strong> <code><?= htmlspecialchars($t['hint']) ?></code>
+              <span class="file-sub"><?= htmlspecialchars(implode(' + ', array_map(fn($s) => TOKEN_SCOPES[$s] ?? $s, tokenScopes($t)))) ?></span>
               <div class="file-sub">
                 erstellt <?= date('d.m.Y H:i', (int)$t['created']) ?> ·
                 <?= $t['last_used'] ? 'zuletzt benutzt ' . date('d.m.Y H:i', (int)$t['last_used']) : 'noch nie benutzt' ?>
@@ -924,6 +1235,11 @@ header('Content-Type: text/html; charset=utf-8');
       <input type="hidden" name="csrf" value="<?= htmlspecialchars(CSRF_TOKEN) ?>">
       <input type="hidden" name="newtoken" value="1">
       <input type="text" name="token_name" maxlength="60" placeholder="Name, z. B. Laptop-Skript oder Claude" required>
+      <select name="token_scope" aria-label="Zugriff">
+        <option value="all">Clipboard + Erkenntnisse</option>
+        <option value="clipboard">nur Clipboard</option>
+        <option value="insights">nur Erkenntnisse</option>
+      </select>
       <button class="btn btn-primary" type="submit">Token erzeugen</button>
     </form>
   </details>
@@ -1181,6 +1497,8 @@ window.addEventListener('beforeunload', e => {
   if (overlay.classList.contains('show')) { e.preventDefault(); e.returnValue = ''; }
 });
 </script>
+
+<?php endif; /* view */ ?>
 
 <?php endif; ?>
 
